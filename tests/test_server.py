@@ -13,6 +13,7 @@ means the whole thing can be checked before a KVM is anywhere near it.
 from __future__ import annotations
 
 import asyncio
+from dataclasses import replace
 import json
 import logging
 import sys
@@ -22,7 +23,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 
-from espkvm_mcp.device import Config, Device  # noqa: E402
+from espkvm_mcp.device import Config, Device, DeviceError  # noqa: E402
 from espkvm_mcp.server import build  # noqa: E402
 
 SCREEN = {
@@ -59,6 +60,17 @@ class Stub(BaseHTTPRequestHandler):
             self.wfile.write(body)
 
     def do_GET(self):
+        if self.path == "/api/v1/auth/session":
+            return self._send(200, b'{"authenticated":false,"oidc":"Pocket ID","oidcSession":false}')
+        if self.path == "/protected":
+            if self.headers.get("Cookie") == "kvm_session=browser":
+                return self._send(200, b'{"oidcSession":true,"viewOnly":true}')
+            return self._send(401, b'{"error":"authentication required"}')
+        if self.path == "/redirect":
+            self.send_response(303)
+            self.send_header("Location", "/protected")
+            self.end_headers()
+            return
         if self.path == "/api/v1/screen/text":
             if not state["text"]:
                 return self._send(204)
@@ -80,6 +92,8 @@ class Stub(BaseHTTPRequestHandler):
         n = int(self.headers.get("Content-Length", 0))
         body = json.loads(self.rfile.read(n) or b"{}")
         state["posts"].append((self.path, body))
+        if self.path == "/owner-only":
+            return self._send(403, b'{"viewOnly":true,"error":"this sign-in can only watch"}')
         if self.path == "/api/v1/auth/login":
             self.send_response(200)
             self.send_header("Set-Cookie", "kvm_session=abc; Path=/")
@@ -114,6 +128,33 @@ def check(ok, what):
         failures += 1
 
 
+def browser_sessions(cfg):
+    shared = Device(replace(cfg, session="browser"))
+    expired = Device(replace(cfg, session="expired"))
+    missing = Device(replace(cfg, password=""))
+    try:
+        check(shared.json("GET", "/protected")["oidcSession"], "an SSO cookie works without a password")
+        check(shared.request("GET", "/redirect").status_code == 303,
+              "a supplied session never follows a redirect")
+        for device, method, path, message in [
+            (expired, "GET", "/protected", "session in ESPKVM_SESSION has ended"),
+            (missing, "GET", "/protected", "OpenID Connect is available"),
+            (shared, "POST", "/owner-only", "view-only"),
+        ]:
+            try:
+                device.json(method, path)
+            except DeviceError as e:
+                check(message in str(e), message)
+            else:
+                check(False, message)
+        check(not any(path == "/api/v1/auth/login" for path, _ in state["posts"]),
+              "no password login after a shared cookie expires or SSO is offered")
+    finally:
+        for device in (shared, expired, missing):
+            device.http.close()
+        state["posts"].clear()
+
+
 def main() -> int:
     logging.disable(logging.INFO)  # httpx narrates every request otherwise
     srv = HTTPServer(("127.0.0.1", 0), Stub)
@@ -121,6 +162,7 @@ def main() -> int:
     port = srv.server_address[1]
 
     cfg = Config(url=f"http://127.0.0.1:{port}", user="admin", password="admin", verify=False)
+    browser_sessions(cfg)
     mcp = build(Device(cfg), allow_input=True, allow_power=True)
 
     out = call(mcp, "read_screen")

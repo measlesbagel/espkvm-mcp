@@ -119,13 +119,32 @@ To build the image yourself: `podman build -t espkvm-mcp .`, or
 | `ESPKVM_URL` | the device, e.g. `https://espkvm.local` — required |
 | `ESPKVM_PASSWORD` | the console password |
 | `ESPKVM_USER` | defaults to `admin` |
-| `ESPKVM_SESSION` | a `kvm_session` cookie from a signed-in browser, used instead of the password - the only way in when two-factor sign-in is on. A device restart ends it |
+| `ESPKVM_SESSION` | the value of the device's `kvm_session` cookie from a signed-in browser. Takes precedence over the local password and works with two-factor sign-in or OpenID Connect |
 | `ESPKVM_CA` | path to the device's CA certificate (download it from `/cert.pem`) |
 | `ESPKVM_INSECURE` | `1` to accept the device's certificate without checking it |
 
 A device issues its own certificate, so one of `ESPKVM_CA` or `ESPKVM_INSECURE`
 is usually needed. Prefer the CA: it is one download and it makes the connection
 real rather than nominal.
+
+### Using a browser session
+
+For Pocket ID or another OpenID Connect provider, sign in through the console
+at the exact HTTPS address in `ESPKVM_URL`. Supply only the ESP-KVM cookie
+value through `ESPKVM_SESSION`. Treat it as a password. Keep it out of prompts
+and logs. A supplied session does not follow redirects or fall back to a
+password when it expires.
+
+`GET /api/v1/auth/session` returns the provider label in `oidc` when offered,
+`oidcSession` for an SSO session, and `viewOnly` for a viewer. Earlier firmware
+can omit these fields. A viewer cannot send input or control power, even when
+the corresponding tools are enabled. An SSO session ends at ID token expiry,
+after one hour at most, on a device restart or when the provider settings
+change. Sign in again and replace the cookie after a 401.
+
+The console handles discovery, the browser redirect and the callback. This
+server never needs a provider token, client secret or passkey. The firmware's
+separate built-in `/mcp` endpoint still uses its own scoped agent token.
 
 ## Before you turn on input
 

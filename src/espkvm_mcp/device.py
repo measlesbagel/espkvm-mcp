@@ -61,12 +61,13 @@ class Device:
             base_url=cfg.url,
             verify=cfg.verify,
             timeout=15.0,
-            follow_redirects=True,
+            # A supplied browser cookie belongs only to the configured console.
+            # An HTTP redirect must never forward it to an identity provider.
+            follow_redirects=not cfg.session,
             headers={"X-ESP-KVM": "1"},
         )
         if cfg.session:
-            # A person's own session, handed over: the only way in when
-            # two-factor sign-in is on, since a password alone is not enough.
+            # The same device cookie works after local two-factor or OIDC login.
             self.http.cookies.set("kvm_session", cfg.session)
 
     # ---- plumbing --------------------------------------------------------
@@ -74,9 +75,23 @@ class Device:
     def login(self) -> None:
         if self.cfg.session:
             raise DeviceError(
-                "the session in ESPKVM_SESSION has ended (a restart ends every "
-                "session) - export a fresh kvm_session cookie from the browser"
+                "the session in ESPKVM_SESSION has ended. Sign in again at the "
+                "configured console and replace its kvm_session cookie. "
+                "OpenID Connect sessions expire within an hour or at restart."
             )
+        if not self.cfg.password:
+            # Avoid a failed password attempt on a device offering browser SSO.
+            info = self.http.get("/api/v1/auth/session")
+            try:
+                session = info.json() if info.is_success else None
+            except ValueError:
+                session = None
+            if isinstance(session, dict) and session.get("oidc"):
+                raise DeviceError(
+                    "OpenID Connect is available. Sign in to ESP-KVM in a browser "
+                    "and set ESPKVM_SESSION to the device's kvm_session cookie. "
+                    "Keep provider tokens out of the MCP configuration."
+                )
         r = self.http.post(
             "/api/v1/auth/login",
             json={"user": self.cfg.user, "password": self.cfg.password},
@@ -100,6 +115,16 @@ class Device:
         if r.status_code == 401:
             self.login()
             r = self.http.request(method, path, **kw)
+        if r.status_code == 403:
+            try:
+                refusal = r.json()
+            except ValueError:
+                refusal = None
+            if isinstance(refusal, dict) and refusal.get("viewOnly") is True:
+                raise DeviceError(
+                    "this ESP-KVM session is view-only. Only an owner can perform "
+                    "this action. For OpenID Connect, check the owner group mapping."
+                )
         return r
 
     def json(self, method: str, path: str, **kw: Any) -> Any:
